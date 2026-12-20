@@ -230,8 +230,7 @@ AccuracySec=5
 WantedBy=timers.target
 UNIT
   systemctl daemon-reload
-  systemctl enable --now obhod-relay-agent.timer >/dev/null
-  "$AGENT_BIN"
+  systemctl enable --now obhod-relay-agent.timer >/dev/null  # таймер сразу запускает первую проверку
   echo
   echo "Агент включён: раз в минуту спрашивает $url, куда пересылать. Журнал: journalctl -t obhod-relay-agent"
 }

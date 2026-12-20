@@ -4,6 +4,9 @@
 #
 # Одной командой на НОВОМ сервере (под root), пересылка на указанный адрес:
 #   curl -fsSL https://raw.githubusercontent.com/universe249/obhodch/main/relay-setup.sh | bash -s install 82.25.174.216
+# С центром управления (команду с id и ключом присылает админ-бот, кнопка «➕ Передатчик»):
+#   curl -fsSL https://raw.githubusercontent.com/universe249/obhodch/main/relay-setup.sh | bash -s agent АДРЕС_ЦЕНТРА ID КЛЮЧ
+#   Агент раз в минуту спрашивает у центра, куда пересылать, и сам переключается. SSH для этого не нужен.
 # Сменить, куда пересылать (сервер уже настроен):  bash relay-setup.sh retarget 138.124.51.229
 # Проверка:                                         bash relay-setup.sh status
 # Удаление (вернуть как было):                      bash relay-setup.sh remove
@@ -12,6 +15,8 @@
 set -euo pipefail
 
 RULES_EXISTING=/etc/obhod-relay.nft
+AGENT_CONF=/etc/obhod-relay-agent.conf
+AGENT_BIN=/usr/local/sbin/obhod-relay-agent
 # куда пересылать: 2-й аргумент, иначе то, что уже настроено, иначе основной сервер
 TARGET="${2:-${TARGET:-$(grep -oE 'dnat to [0-9.]+' "$RULES_EXISTING" 2>/dev/null | head -1 | awk '{print $3}')}}"
 TARGET="${TARGET:-82.25.174.216}"
@@ -59,6 +64,8 @@ retarget() {
 }
 
 remove() {
+  systemctl disable --now obhod-relay-agent.timer 2>/dev/null || true
+  rm -f "$AGENT_CONF" "$AGENT_BIN" /etc/systemd/system/obhod-relay-agent.service /etc/systemd/system/obhod-relay-agent.timer
   systemctl disable --now obhod-relay 2>/dev/null || true
   nft delete table ip obhod_relay 2>/dev/null || true
   rm -f "$RULES" "$UNIT" "$SYSCTL"
@@ -148,10 +155,92 @@ EOF
   echo "Добавь его в боте (Запасные адреса) или в FAILOVER воркера obhod-watch."
 }
 
+
+agent() {
+  need_root
+  local url="${2:-}" id="${3:-}" token="${4:-}"
+  [[ "$url" =~ ^https:// && -n "$id" && -n "$token" ]] || { echo "использование: bash relay-setup.sh agent https://АДРЕС_ЦЕНТРА ID КЛЮЧ"; exit 1; }
+  url="${url%/}"
+  command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl >/dev/null; }
+  echo "== спрашиваю у центра, куда пересылать"
+  local resp t
+  resp=$(curl -4 -fsS -m 20 -H "X-Token: $token" "$url/a?id=$id&cur=&ok=0") || { echo "Центр $url не ответил или ключ неверный. Ничего не менял."; exit 1; }
+  t=$(printf '%s\n' "$resp" | sed -n 's/^TARGET=//p' | head -1)
+  [[ "$t" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Центр не дал адрес (ответ: $resp). Ничего не менял."; exit 1; }
+  if [ -f "$RULES" ] && grep -q "dnat to" "$RULES"; then
+    TARGET="$t"; retarget retarget "$t"
+  else
+    TARGET="$t"; install
+  fi
+  ( umask 077; cat > "$AGENT_CONF" <<CONF
+URL=$url
+ID=$id
+TOKEN=$token
+TCP_PORTS="$TCP_PORTS"
+UDP_PORTS="$UDP_PORTS"
+CONF
+  )
+  cat > "$AGENT_BIN" <<'AGENT'
+#!/usr/bin/env bash
+# Агент передатчика «Обхода»: спрашивает у центра управления, куда пересылать, и применяет, если адрес сменился.
+# Если центр не отвечает, ничего не трогает: пересылка продолжает работать на старый адрес.
+set -u
+. /etc/obhod-relay-agent.conf
+RULES=/etc/obhod-relay.nft
+cur=$(grep -oE 'dnat to [0-9.]+' "$RULES" 2>/dev/null | head -1 | awk '{print $3}')
+ok=0
+[ -n "$cur" ] && timeout 4 bash -c "</dev/tcp/$cur/443" 2>/dev/null && ok=1
+resp=$(curl -4 -fsS -m 20 -H "X-Token: $TOKEN" "$URL/a?id=$ID&cur=$cur&ok=$ok") || exit 0
+new=$(printf '%s\n' "$resp" | sed -n 's/^TARGET=//p' | head -1)
+[[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+[ "$new" = "$cur" ] && exit 0
+cp "$RULES" "$RULES.bak"
+sed -i -E "s/(dnat to |ip daddr )[0-9.]+/\1$new/" "$RULES"
+if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+  for p in ${TCP_PORTS//,/ }; do ufw route allow proto tcp to "$new" port "$p" >/dev/null; done
+  for p in ${UDP_PORTS//,/ }; do ufw route allow proto udp to "$new" port "$p" >/dev/null; done
+fi
+if systemctl restart obhod-relay; then
+  logger -t obhod-relay-agent "пересылка: $cur -> $new"
+else
+  cp "$RULES.bak" "$RULES"; systemctl restart obhod-relay
+  logger -t obhod-relay-agent "не удалось применить $new, вернул $cur"
+fi
+AGENT
+  chmod 700 "$AGENT_BIN"
+  cat > /etc/systemd/system/obhod-relay-agent.service <<UNIT
+[Unit]
+Description=Obhod relay agent (asks the control center where to forward)
+After=network-online.target obhod-relay.service
+
+[Service]
+Type=oneshot
+ExecStart=$AGENT_BIN
+UNIT
+  cat > /etc/systemd/system/obhod-relay-agent.timer <<UNIT
+[Unit]
+Description=Obhod relay agent every minute
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now obhod-relay-agent.timer >/dev/null
+  "$AGENT_BIN"
+  echo
+  echo "Агент включён: раз в минуту спрашивает $url, куда пересылать. Журнал: journalctl -t obhod-relay-agent"
+}
+
 case "${1:-install}" in
   install) install ;;
   retarget) retarget "$@" ;;
+  agent) agent "$@" ;;
   status) status ;;
   remove) need_root; remove ;;
-  *) echo "использование: bash relay-setup.sh [install АДРЕС|retarget АДРЕС|status|remove]"; exit 1 ;;
+  *) echo "использование: bash relay-setup.sh [install АДРЕС|agent ЦЕНТР ID КЛЮЧ|retarget АДРЕС|status|remove]"; exit 1 ;;
 esac

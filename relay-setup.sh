@@ -192,6 +192,31 @@ ok=0
 [ -n "$cur" ] && timeout 4 bash -c "</dev/tcp/$cur/443" 2>/dev/null && ok=1
 resp=$(curl -4 -fsS -m 20 -H "X-Token: $TOKEN" "$URL/a?id=$ID&cur=$cur&ok=$ok") || exit 0
 new=$(printf '%s\n' "$resp" | sed -n 's/^TARGET=//p' | head -1)
+
+# Проверка из России: центр прислал PROBE=адреса — смотрим, открываются ли они ОТСЮДА, и сообщаем.
+# Качаем файл на ~74 КБ, а не просто стучимся в порт: блокировка часто пропускает начало соединения и рвёт его после 16 КБ.
+probe_one() {
+  local i
+  for i in 1 2; do
+    if timeout 5 bash -c "</dev/tcp/$1/8443" 2>/dev/null \
+      && curl -4 -sk -m 12 -o /dev/null --resolve "hoop.un1v249.ru:8444:$1" https://hoop.un1v249.ru:8444/app/logo.png; then return 0; fi
+    [ "$i" = 1 ] && sleep 3
+  done
+  return 1
+}
+list=$(printf '%s\n' "$resp" | sed -n 's/^PROBE=//p' | head -1)
+stamp=/run/obhod-probe.last
+if [[ "$list" =~ ^[0-9.,]+$ ]] && { [ "${1:-}" = now ] || [ $(( $(date +%s) - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge 170 ]; }; then
+  date +%s > "$stamp"
+  res=""
+  for ip in ${list//,/ }; do
+    if probe_one "$ip"; then v=1; else v=0; fi
+    [ "${1:-}" = now ] && { [ $v = 1 ] && echo "  $ip: открывается отсюда" || echo "  $ip: НЕ открывается отсюда"; }
+    res="$res${res:+,}$ip:$v"
+  done
+  curl -4 -fsS -m 20 -o /dev/null -H "X-Token: $TOKEN" "$URL/p?id=$ID&r=$res" || true
+fi
+
 [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
 [ "$new" = "$cur" ] && exit 0
 cp "$RULES" "$RULES.bak"
@@ -232,6 +257,11 @@ UNIT
   systemctl daemon-reload
   systemctl enable --now obhod-relay-agent.timer >/dev/null  # таймер сразу запускает первую проверку
   echo
+  if printf '%s\n' "$resp" | grep -q '^PROBE='; then
+    echo "== проверка из России: какие передатчики открываются с этого сервера"
+    "$AGENT_BIN" now
+    echo
+  fi
   echo "Агент включён: раз в минуту спрашивает $url, куда пересылать. Журнал: journalctl -t obhod-relay-agent"
 }
 

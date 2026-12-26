@@ -188,48 +188,52 @@ set -u
 . /etc/obhod-relay-agent.conf
 RULES=/etc/obhod-relay.nft
 cur=$(grep -oE 'dnat to [0-9.]+' "$RULES" 2>/dev/null | head -1 | awk '{print $3}')
-ok=0
-[ -n "$cur" ] && timeout 4 bash -c "</dev/tcp/$cur/443" 2>/dev/null && ok=1
-resp=$(curl -4 -fsS -m 20 -H "X-Token: $TOKEN" "$URL/a?id=$ID&cur=$cur&ok=$ok") || exit 0
-new=$(printf '%s\n' "$resp" | sed -n 's/^TARGET=//p' | head -1)
-
-# Проверка из России: центр прислал PROBE=адреса — смотрим, открываются ли они ОТСЮДА, и сообщаем.
-# Качаем файл на ~74 КБ, а не просто стучимся в порт: блокировка часто пропускает начало соединения и рвёт его после 16 КБ.
-probe_one() {
-  local i
-  for i in 1 2; do
-    if timeout 5 bash -c "</dev/tcp/$1/8443" 2>/dev/null \
-      && curl -4 -sk -m 12 -o /dev/null --resolve "hoop.un1v249.ru:8444:$1" https://hoop.un1v249.ru:8444/app/logo.png; then return 0; fi
-    [ "$i" = 1 ] && sleep 3
+# Живой ли путь через адрес $1: по-настоящему скачать файл с бота (74 КБ) и пройти TLS на 8443.
+# Просто открыть порт мало: блокировка часто пропускает соединение и рвёт его на TLS или после 16 КБ.
+# Три попытки: защита некоторых хостеров сбрасывает первое подключение, хотя следующие проходят.
+why=""
+path_ok() {
+  local i a=0 b=0 t
+  for i in 1 2 3; do
+    [ $a = 1 ] || { curl -4 -sk -m 10 -o /dev/null --resolve "hoop.un1v249.ru:8444:$1" https://hoop.un1v249.ru:8444/app/logo.png && a=1; }
+    [ $b = 1 ] || { t=$(curl -4 -sk -m 6 -o /dev/null -w '%{time_appconnect}' --resolve "hoop.un1v249.ru:8443:$1" https://hoop.un1v249.ru:8443/); [[ "$t" =~ [1-9] ]] && b=1; }
+    [ $a$b = 11 ] && return 0
+    sleep 2
   done
+  why="8444: $([ $a = 1 ] && echo да || echo нет), 8443: $([ $b = 1 ] && echo да || echo нет)"
   return 1
 }
+ok=0
+[ -n "$cur" ] && path_ok "$cur" && ok=1
+resp=$(curl -4 -fsS -m 20 -H "X-Token: $TOKEN" "$URL/a?id=$ID&cur=$cur&ok=$ok") || exit 0
+new=$(printf '%s\n' "$resp" | sed -n 's/^TARGET=//p' | head -1)
+if [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$new" != "$cur" ]; then
+  cp "$RULES" "$RULES.bak"
+  sed -i -E "s/(dnat to |ip daddr )[0-9.]+/\1$new/" "$RULES"
+  if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+    for p in ${TCP_PORTS//,/ }; do ufw route allow proto tcp to "$new" port "$p" >/dev/null; done
+    for p in ${UDP_PORTS//,/ }; do ufw route allow proto udp to "$new" port "$p" >/dev/null; done
+  fi
+  if systemctl restart obhod-relay; then
+    logger -t obhod-relay-agent "пересылка: $cur -> $new"
+  else
+    cp "$RULES.bak" "$RULES"; systemctl restart obhod-relay
+    logger -t obhod-relay-agent "не удалось применить $new, вернул $cur"
+  fi
+fi
+
+# Проверка из России: центр прислал PROBE=адреса — смотрим, проходит ли через них трафик ОТСЮДА, и сообщаем.
 list=$(printf '%s\n' "$resp" | sed -n 's/^PROBE=//p' | head -1)
 stamp=/run/obhod-probe.last
 if [[ "$list" =~ ^[0-9.,]+$ ]] && { [ "${1:-}" = now ] || [ $(( $(date +%s) - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge 170 ]; }; then
   date +%s > "$stamp"
   res=""
   for ip in ${list//,/ }; do
-    if probe_one "$ip"; then v=1; else v=0; fi
-    [ "${1:-}" = now ] && { [ $v = 1 ] && echo "  $ip: открывается отсюда" || echo "  $ip: НЕ открывается отсюда"; }
+    if path_ok "$ip"; then v=1; else v=0; fi
+    [ "${1:-}" = now ] && { [ $v = 1 ] && echo "  $ip: работает отсюда" || echo "  $ip: НЕ работает отсюда ($why)"; }
     res="$res${res:+,}$ip:$v"
   done
   curl -4 -fsS -m 20 -o /dev/null -H "X-Token: $TOKEN" "$URL/p?id=$ID&r=$res" || true
-fi
-
-[[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
-[ "$new" = "$cur" ] && exit 0
-cp "$RULES" "$RULES.bak"
-sed -i -E "s/(dnat to |ip daddr )[0-9.]+/\1$new/" "$RULES"
-if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
-  for p in ${TCP_PORTS//,/ }; do ufw route allow proto tcp to "$new" port "$p" >/dev/null; done
-  for p in ${UDP_PORTS//,/ }; do ufw route allow proto udp to "$new" port "$p" >/dev/null; done
-fi
-if systemctl restart obhod-relay; then
-  logger -t obhod-relay-agent "пересылка: $cur -> $new"
-else
-  cp "$RULES.bak" "$RULES"; systemctl restart obhod-relay
-  logger -t obhod-relay-agent "не удалось применить $new, вернул $cur"
 fi
 AGENT
   chmod 700 "$AGENT_BIN"
